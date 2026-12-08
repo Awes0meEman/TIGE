@@ -1,6 +1,10 @@
-# Game Engine Architecture Reference
+# TIGE Engine Architecture Reference
 
-A living reference document covering all architectural decisions made during the design of this data-driven MMO game engine. Intended as a guide for contributors working on both the C# engine and YAML content.
+A living reference document covering the architectural decisions behind TIGE, a data-driven game engine. It is a guide for contributors to the engine, and for authors of game projects that consume it.
+
+> **Scope of this repository.** This repo contains the engine only. Games, game content, game rules, and clients (renderers, input layers) live in separate projects that reference the engine. Game-specific code or YAML in this repo exists **only as test fixtures**. Game concepts that appear in this document (items, skills, doors, recipes, and so on) are illustrative examples of what a consuming game might build. They are not engine features.
+
+> **Pending revisions.** [`ROADMAP.md`](ROADMAP.md) §2 records decisions that change parts of this document: multiple actors, a fixed tick loop, a YAML expression language, generic entities, determinism, and queued events. Most affected are the single-player `world.player_pos` path, the hard-coded Tile → Item → Npc → Player layers, and the list-only `add`. Where the two documents conflict, the roadmap wins until this document is updated.
 
 ---
 
@@ -11,7 +15,7 @@ A living reference document covering all architectural decisions made during the
 3. [File Structure](#3-file-structure)
 4. [The Engine Layer](#4-the-engine-layer)
 5. [The Effect System](#5-the-effect-system)
-6. [The Rule System](#7-the-rule-system)
+6. [The Rule System](#6-the-rule-system)
 7. [The System Loader](#7-the-system-loader)
 8. [Content Registry](#8-content-registry)
 9. [Game State](#9-game-state)
@@ -19,22 +23,30 @@ A living reference document covering all architectural decisions made during the
 11. [The Render Snapshot](#11-the-render-snapshot)
 12. [YAML Schemas](#12-yaml-schemas)
 13. [Contributor Patterns](#13-contributor-patterns)
-14. [What Stays in C# vs YAML](#14-what-stays-in-c-vs-yaml)
+14. [What Lives Where](#14-what-lives-where)
 
 ---
 
 ## 1. Project Overview
 
-An auto-battler MMO with OSRS-inspired skills, base building, roguelike dungeon runs, and a meta/self-aware tone. The game is designed to be playable in a browser (web-first) with an optional desktop client. Both clients share the same engine and content — only the rendering layer differs.
+TIGE ("TIGE Isn't a Game Engine") is a data-driven, tile-based game engine. A game is defined almost entirely in YAML: content definitions, event-driven systems, and maps. A small set of C# rule functions and built-ins, registered by the game at startup, fills in the rest. The engine produces render snapshots of raw IDs, so any client can draw a game: text, sprite, browser, or headless.
 
-### Core game systems
+### What the engine provides
 
-- **Skills** — crafting, magic, and combat skills with OSRS-style leveling and milestones
-- **Base building** — player base with NPC workers, buildings, and passive resource generation
-- **Combat** — semi-active: auto-resolves but player can use abilities and consumables
-- **Roguelike dungeons** — procedurally generated runs with rewards feeding back into the base
-- **Static world map** — tile-based, authored in YAML, areas linked via transition tiles
-- **Meta layer** — snarky tooltips, game-aware NPC dialogue, fourth-wall humor
+- **Game state.** A nested dictionary with dot-path access.
+- **Event bus.** Publish/subscribe routing between systems.
+- **Effect execution.** Four primitives (`set`, `add`, `emit`, `call`) with `$$` variable resolution.
+- **Rule registry.** Named boolean rule functions that games register.
+- **System loader.** YAML systems wired to the event bus.
+- **Content registry.** Dynamic, schema-light YAML definitions.
+- **Map system.** ASCII-grid maps, tilesets, legends, and map transitions.
+- **Render snapshots.** Full and delta snapshots of layered raw IDs for clients to resolve.
+
+### What the engine does not provide
+
+- Any game concept: skills, items, combat, quests, crafting, NPC behaviour, and so on.
+- Any client: renderers, input handling, asset loading, UI.
+- Any shipped content or systems, apart from test fixtures.
 
 ---
 
@@ -42,31 +54,34 @@ An auto-battler MMO with OSRS-inspired skills, base building, roguelike dungeon 
 
 > The engine executes primitives. It never knows what they mean.
 
-Every architectural decision flows from this principle. Game concepts — skills, recipes, doors, quests, NPCs — live entirely in YAML and in registered rule functions. The engine core has no knowledge of any of them.
+Every architectural decision flows from this principle. Game concepts such as skills, recipes, doors, quests and NPCs live entirely in a game project's YAML and in the rule functions that game registers. The engine core has no knowledge of any of them.
 
 ### The three layers
 
 ```
 ┌─────────────────────────────────────────────────────┐
-│                   YAML CONTENT                       │
-│  items · skills · maps · tilesets · systems · npcs  │
-│  All game rules, definitions, and behaviors here    │
+│          GAME PROJECT  (separate repository)         │
+│  YAML: content · systems · maps · tilesets           │
+│  C#:   rule functions · built-ins · bootstrap        │
 └────────────────────┬────────────────────────────────┘
-                     │ loaded by
+                     │ loaded and registered into
 ┌────────────────────▼────────────────────────────────┐
-│                  C# ENGINE CORE                      │
+│           TIGE ENGINE  (this repository)             │
 │  GameState · EventBus · EffectExecutor               │
 │  RuleRegistry · SystemLoader · ContentRegistry       │
+│  MapLoader · TileGrid · SnapshotBuilder              │
 │  Knows: set, add, emit, call, dot-paths, events     │
 │  Does NOT know: skills, crafting, doors, quests     │
 └────────────────────┬────────────────────────────────┘
-                     │ exposes state via
+                     │ exposes state via RenderSnapshot
 ┌────────────────────▼────────────────────────────────┐
-│                   CLIENTS                            │
-│  Text renderer · Sprite renderer · Headless tests   │
-│  Read RenderSnapshot · Resolve own art references   │
+│          CLIENTS  (separate repositories)            │
+│  Text renderer · Sprite renderer · Web client        │
+│  Implement IRenderer · Resolve own art references   │
 └─────────────────────────────────────────────────────┘
 ```
+
+Only the middle layer lives in this repository. Tests here may define small fixture games (YAML plus rule functions) to exercise the engine, but those fixtures are not shipped and must not be depended on.
 
 ### Key decisions
 
@@ -80,43 +95,50 @@ Every architectural decision flows from this principle. Game concepts — skills
 
 ## 3. File Structure
 
+### This repository (engine)
+
+The code uses one class per file.
+
 ```
-/content/
-  items.yaml          Item definitions (weapons, armor, consumables, materials)
-  skills.yaml         Skill definitions with XP curve and milestones
-  tilesets.yaml       Tile character definitions with ASCII art and color
-  maps.yaml           Static map areas with ASCII grids and legends
-  entities.yaml       16x16 ASCII art for player, NPCs, and ground items
-  doors.yaml          Door definitions with lock/permission requirements
-  npcs.yaml           (future) NPC definitions
-  quests.yaml         (future) Quest definitions
-  buildings.yaml      (future) Base building definitions
+/Docs/
+  ARCHITECTURE.md       This document
 
-/systems/
-  crafting.yaml       Crafting attempt handler
-  skills.yaml         XP grant handler
-  doors.yaml          Door interact handler
-  movement.yaml       Player movement and interact handlers
-  (drop new .yaml files here to add new game systems)
+/Engine/
+  Engine.sln
+  Engine/               Engine class library
+    Core/               (namespace Engine.Core)
+      GameState, EventBus, EffectExecutor, RuleContext, RuleRegistry,
+      SystemLoader, ContentRegistry, SchemaValidator, Definition
+    Map/                (namespace Engine.Map)
+      TileInstance, TileGrid, MapLoader, MapRules
+    Render/             (planned, namespace Engine.Render)
+      LayerData, CellSnapshot, FullSnapshot, DeltaSnapshot,
+      IRenderer, SnapshotBuilder
+  Engine.Tests/         xUnit engine tests (mirror Core/, Map/, ...)
+    Fixtures/           Minimal test-only YAML, copied to the build output
+```
 
-/src/Engine/
-  EngineCore.cs       GameState, EventBus, EffectExecutor, RuleContext,
-                      RuleRegistry, SystemLoader, ContentRegistry,
-                      SchemaValidator, Definition
-  MapSystem.cs        TileInstance, TileGrid, MapLoader, MapRules
-  RenderSnapshot.cs   LayerData, CellSnapshot, FullSnapshot, DeltaSnapshot,
-                      IRenderer, SnapshotBuilder
+Test fixtures exist only to exercise engine behaviour. Keep them minimal and generic where possible (for example `widgets`, `test_event`, `flag_is_set`). They are not a game and must not grow into one.
 
-/src/Game/
-  GameSystems.cs      SharedRules, CraftingRules, DoorRules, SkillRules,
-                      GameBootstrap, EngineContext
+### A consuming game project (separate repository)
+
+A game references the engine and supplies everything game-specific. The following layout is a suggestion, not a requirement:
+
+```
+/content/        Content definitions, one YAML file per content type
+                 (for example items.yaml, tilesets.yaml, maps.yaml)
+/systems/        System YAML files, auto-loaded by SystemLoader
+/src/Game/       Rule functions, built-ins, and the game's bootstrap
+                 (registers rules, built-ins and schema requirements,
+                 then loads content, systems and maps)
+/src/Client.*/   One or more clients that implement IRenderer
 ```
 
 ---
 
 ## 4. The Engine Layer
 
-The engine is intentionally minimal. It contains exactly five concepts:
+The engine is intentionally minimal. Its core contains five concepts:
 
 | Component | Responsibility |
 |---|---|
@@ -126,7 +148,9 @@ The engine is intentionally minimal. It contains exactly five concepts:
 | `RuleRegistry` | Maps rule name strings to rule functions |
 | `SystemLoader` | Reads system YAML files and wires them to the event bus |
 
-The engine imports nothing from `Game.*`. It contains no strings like `"recipe"`, `"skill"`, `"door"`, or any other game concept.
+Supporting these are `ContentRegistry`, `SchemaValidator` and `Definition` (§8), the map system (§10), and render snapshots (§11).
+
+The engine has no dependency on any game project. It contains no strings like `"recipe"`, `"skill"`, `"door"`, or any other game concept. The only names it hard-codes are its own conventions: the YAML keys it parses (`on`, `rules`, `grid`, `legend`, and so on), the `world.*` paths the map system owns (§9), and the events it emits or handles itself (`map.transition`, `map.loaded`).
 
 ---
 
@@ -173,7 +197,7 @@ $$item_id:craft_requirement.skill
 
 Key suffix `_id` is stripped and pluralised to infer content type: `item_id → items`, `door_id → doors`, `npc_id → npcs`.
 
-### Example — skill milestone effects in YAML
+### Example: skill milestone effects in a game's YAML
 
 ```yaml
 effects:
@@ -189,7 +213,7 @@ The engine executes this list. It does not know what a recipe, worker, or title 
 
 ## 6. The Rule System
 
-Rules are named boolean functions registered in `GameBootstrap`. YAML system files reference them by name. When an event fires, the system's rule list is evaluated top-to-bottom. The first failing rule stops execution and fires that rule's `on_fail` effects.
+Rules are named boolean functions. The engine provides the registry and the evaluation loop. The consuming game writes and registers the rule functions during its bootstrap. YAML system files reference them by name. When an event fires, the system's rule list is evaluated top-to-bottom. The first failing rule stops execution and fires that rule's `on_fail` effects.
 
 ### Rule function contract
 
@@ -245,9 +269,9 @@ rules:
       - emit: { event: door.blocked, payload: { reason: no_permission } }
 ```
 
-### Shared rules
+### Example: generic game rules
 
-These rules are generic enough to be reused across any system via a `source:` param:
+The engine ships no game rules. These are examples of rules a game might register. They are generic enough to be reused across any system through a `source:` param, and they show the preferred style:
 
 | Rule name | What it checks |
 |---|---|
@@ -272,7 +296,7 @@ config:                     # static values available as $$key in effects
   xp_amount: 25
 ```
 
-`SystemLoader.LoadAll(directory)` reads every `.yaml` file in the systems directory and subscribes each to the event bus. **Adding a new game system requires only dropping a new YAML file into `/systems/`.**
+`SystemLoader.LoadAll(directory)` reads every `.yaml` file in the directory the game passes in, and subscribes each one to the event bus. **Adding a new game system only requires dropping a new YAML file into the game's systems directory.**
 
 ### System execution flow
 
@@ -330,27 +354,29 @@ item.Has("training_cost")                          // field existence check
 
 ### Schema validation
 
-`SchemaValidator` enforces required fields at load time. Only required fields are listed — optional fields can appear freely in YAML without registration:
+`SchemaValidator` enforces required fields at load time. Only required fields are listed. Optional fields can appear freely in YAML without registration.
+
+The engine registers requirements only for the content types it reads itself:
 
 ```csharp
-// Required fields per content type (enforced at startup):
-["items"]   = { "id", "name", "type" }
-["skills"]  = { "id", "name", "category" }
-["doors"]   = { "id", "name" }
-["maps"]    = { "id", "name", "tileset", "grid" }
+// Built into the engine (the map system depends on these):
+["maps"]     = { "id", "name", "tileset", "grid" }
+["tilesets"] = { "id", "tiles" }
+```
+
+Games register their own content types during bootstrap:
+
+```csharp
+// In the consuming game's bootstrap:
+validator.Require("items",  "id", "name", "type");
+validator.Require("skills", "id", "name", "category");
 ```
 
 ---
 
 ## 9. Game State
 
-All runtime state lives in `GameState`, organised into three top-level buckets:
-
-```
-player.*    Player character state (skills, inventory, flags, permissions, titles)
-base.*      Base building state (buildings, workers, upgrades, resources)
-world.*     World state (current map, player position, NPC positions, ground items)
-```
+All runtime state lives in `GameState`. The engine reserves the `world.*` bucket for the map system and render snapshots. Every other top-level bucket, such as `player.*` or `base.*`, belongs to the game.
 
 ### Dot-path access
 
@@ -362,25 +388,28 @@ state.Add("player.known_recipes", "iron_sword")  // append to list
 
 Intermediate dictionaries are created automatically by `Set`. Reads return `null` if any segment of the path is missing.
 
-### Conventions
+### Engine-owned paths
+
+The map system and `SnapshotBuilder` read and write these paths:
 
 | Path pattern | What it stores |
 |---|---|
-| `player.skills.{skill_id}.xp` | Accumulated XP for a skill |
-| `player.skills.{skill_id}.level` | Current level for a skill |
-| `player.known_recipes` | List of recipe IDs the player can craft |
-| `player.known_abilities` | List of ability IDs the player has unlocked |
-| `player.inventory` | List of item IDs in player inventory |
-| `player.permissions` | List of permission flags the player holds |
-| `player.flags.{flag}` | Boolean flag (quest progress, one-time events) |
-| `player.titles` | List of earned title IDs |
-| `player.stat_bonuses.{stat}` | List of float bonuses; stat system sums these |
-| `base.buildings.{building}.hireable_workers` | Workers available to hire |
-| `base.buildings.{building}.available_upgrades` | Upgrades ready to purchase |
 | `world.current_map` | Active map ID |
 | `world.player_pos.x` / `.y` | Player tile coordinates |
 | `world.maps.{map_id}.npcs.{npc_id}.x` / `.y` | NPC tile coordinates |
 | `world.maps.{map_id}.ground_items.{x}_{y}.item_id` | Item on the ground |
+
+### Example: game-owned paths
+
+These are illustrative conventions a game might adopt. The engine never reads them.
+
+| Path pattern | What it stores |
+|---|---|
+| `player.skills.{skill_id}.xp` / `.level` | Skill progress |
+| `player.inventory` | List of item IDs |
+| `player.permissions` | List of permission flags |
+| `player.flags.{flag}` | Boolean flag (quest progress, one-time events) |
+| `base.buildings.{building}.available_upgrades` | Upgrades ready to purchase |
 
 ---
 
@@ -474,7 +503,9 @@ MapLoader.ActivateMap(targetMap, tx, ty)
   bus.Emit("map.loaded", { map_id, spawn_x, spawn_y })
 ```
 
-### Movement system flow
+### Example: a game's movement system
+
+The engine does not define movement. A game implements it as a system YAML, using rules it registers (which may wrap `TileGrid` queries such as `InBounds` and `IsWalkable`) and a built-in that fires the tile's `on_enter` effects:
 
 ```
 Input layer emits: player.move { target_x, target_y }
@@ -563,7 +594,80 @@ public interface IRenderer
 
 ## 12. YAML Schemas
 
-### items.yaml
+### Engine-consumed schemas
+
+The engine parses these shapes directly: system files, tilesets and maps.
+
+#### systems/*.yaml
+
+```yaml
+on: event.name              # trigger event, required
+failure_event: event.failed # emitted on any rule failure (optional)
+rules:
+  - check: rule_name        # registered rule function name
+    source: door            # optional rule params (passed to ctx.RuleParam)
+    on_fail:                # effects to run if this rule fails
+      - emit: { ... }
+config:
+  xp_amount: 25             # static values available as $$xp_amount in effects
+success_effects:            # effects run if all rules pass
+  - emit: { ... }
+  - set:  { ... }
+```
+
+#### tilesets.yaml
+
+```yaml
+- id: overworld             # string, required
+  name: Overworld tileset
+  tiles:
+    - char: "."             # single ASCII character, required
+      name: Grass           # string, required; becomes the tile layer's ArtId
+      walkable: true        # bool, required
+      on_enter:             # optional effect list
+        - emit: { ... }
+      on_interact:          # optional effect list
+        - emit: { ... }
+      # Any other field (sprite, color, ascii, ...) is passed through
+      # untouched for games and clients to use.
+```
+
+#### maps.yaml
+
+```yaml
+- id: town_square           # string, required
+  name: Town square         # string, required
+  tileset: overworld        # tileset id, required
+  grid: |                   # ASCII art grid, required
+    ################
+    #..............#
+    ##.####.#######
+  legend:
+    ".": grass              # simple: character → tileset tile name
+    ">A":                   # override: adds instance-specific fields
+      tileset_tile: passage_down
+      target_map: blacksmith_district
+      target_x: 7
+      target_y: 1
+  npcs:
+    - npc_id: innkeeper_harold
+      x: 7
+      y: 6
+  items:
+    - item_id: old_notice
+      x: 7
+      y: 2
+      quantity: 1
+  default_spawn:
+    x: 7
+    y: 10
+```
+
+### Example: game content schemas
+
+The engine never reads these schemas. They show how a game might shape its own content. Every field is free-form apart from the required fields the game registers with `SchemaValidator`.
+
+#### items.yaml
 
 ```yaml
 - id: iron_sword           # string, required, unique
@@ -591,7 +695,7 @@ public interface IRenderer
     - emit: { event: player.healed, payload: { amount: 25 } }
 ```
 
-### skills.yaml
+#### skills.yaml
 
 ```yaml
 xp_curve:
@@ -623,78 +727,7 @@ skills:
           - emit: { event: base.worker_unlocked, payload: { worker: apprentice_smith } }
 ```
 
-### tilesets.yaml
-
-```yaml
-- id: overworld             # string, required
-  name: Overworld tileset
-  tiles:
-    - char: "."             # single ASCII character, required
-      name: Grass           # string, required
-      sprite: tiles/...     # sprite client path
-      walkable: true        # bool, required
-      color:
-        fg: bright_green    # ANSI color name
-        bg: black
-      ascii: |              # exactly 16 lines of exactly 16 characters
-        .,. , . .,. ,  ,
-        ...
-      on_enter:             # optional effect list
-        - emit: { ... }
-      on_interact:          # optional effect list
-        - emit: { ... }
-```
-
-### maps.yaml
-
-```yaml
-- id: town_square           # string, required
-  name: Town square         # string, required
-  tileset: overworld        # tileset id, required
-  music: music/theme.ogg
-  grid: |                   # ASCII art grid, required
-    ################
-    #..............#
-    ##.####.#######
-  legend:
-    ".": grass              # simple: character → tileset tile name
-    ">A":                   # override: adds instance-specific fields
-      tileset_tile: passage_down
-      target_map: blacksmith_district
-      target_x: 7
-      target_y: 1
-  npcs:
-    - npc_id: innkeeper_harold
-      x: 7
-      y: 6
-  items:
-    - item_id: old_notice
-      x: 7
-      y: 2
-      quantity: 1
-  default_spawn:
-    x: 7
-    y: 10
-```
-
-### systems/*.yaml
-
-```yaml
-on: event.name              # trigger event, required
-failure_event: event.failed # emitted on any rule failure (optional)
-rules:
-  - check: rule_name        # registered rule function name
-    source: door            # optional rule params (passed to ctx.RuleParam)
-    on_fail:                # effects to run if this rule fails
-      - emit: { ... }
-config:
-  xp_amount: 25             # static values available as $$xp_amount in effects
-success_effects:            # effects run if all rules pass
-  - emit: { ... }
-  - set:  { ... }
-```
-
-### entities.yaml
+#### entities.yaml (client art, read by clients rather than the engine)
 
 ```yaml
 - id: player                # string, required — matches LayerData.ArtId
@@ -710,22 +743,41 @@ success_effects:            # effects run if all rules pass
 
 ## 13. Contributor Patterns
 
-### Adding a new content type
+Patterns are split by where the work happens. Engine work happens in this repository. Game and client work happens in a consuming project.
 
-1. Create `/content/thing.yaml` with `id` and any fields you need
-2. Add `"thing": ["id", "name"]` to `SchemaValidator._requiredFields`
-3. Add `content.LoadList("things", "content/thing.yaml")` in `GameBootstrap`
-4. Done — use `content.TryGet("things", id)` anywhere
+### In this repository (engine)
 
-### Adding a new game system
+#### Adding or changing an engine component
 
-1. Create `/systems/my_system.yaml` with `on`, `rules`, `success_effects`
-2. Reference only already-registered rule names
-3. `SystemLoader.LoadAll()` picks it up automatically — no C# changes
+1. Read the relevant section of this document first.
+2. Keep game concepts out. If a change needs a word like "item", "skill" or "door", it belongs in a game project, or the engine needs a more generic primitive instead.
+3. Cover the behaviour with tests in `Engine.Tests`. Where YAML is needed, use minimal fixtures under `Engine.Tests/Fixtures/`.
+4. Update this document if the change alters a contract: a primitive, a YAML key the engine parses, an engine-owned state path, or a public API.
 
-### Adding a new rule
+#### Writing test fixtures
 
-1. Write a static method in the appropriate rules class in `GameSystems.cs`:
+- Fixtures are test-only. They are never shipped and never used as a game.
+- Prefer neutral names (`widgets`, `test.event`, `flag_is_set`) over game-flavoured ones.
+- Rule functions and built-ins that fixtures need live in the test project, not in `Engine/Engine/`.
+
+### In a consuming game project
+
+#### Adding a new content type
+
+1. Create `content/thing.yaml` with `id` and any fields you need.
+2. Register required fields during bootstrap: `validator.Require("things", "id", "name")`.
+3. Load it during bootstrap: `content.LoadList("things", "content/thing.yaml")`.
+4. Use `content.TryGet("things", id)` anywhere. No engine changes are needed.
+
+#### Adding a new game system
+
+1. Create `systems/my_system.yaml` with `on`, `rules` and `success_effects`.
+2. Reference only rule names you have already registered.
+3. `SystemLoader.LoadAll()` picks it up automatically. No C# changes are needed.
+
+#### Adding a new rule
+
+1. Write a static method in the game's rules code:
    ```csharp
    public static bool MyNewRule(RuleContext ctx)
    {
@@ -735,7 +787,7 @@ success_effects:            # effects run if all rules pass
        // ... check something, return bool
    }
    ```
-2. Register it in `GameBootstrap`:
+2. Register it during bootstrap:
    ```csharp
    rules.Register("my_new_rule", MyRuleClass.MyNewRule);
    ```
@@ -745,9 +797,9 @@ success_effects:            # effects run if all rules pass
      source: door
    ```
 
-### Adding a new built-in
+#### Adding a new built-in
 
-Built-ins are for cases where you need to both read state *and* execute effects — something a pure `bool` rule cannot do. Use them sparingly.
+Use a built-in when you need to both read state *and* execute effects, which a pure `bool` rule cannot do. Use them sparingly.
 
 ```csharp
 executor.RegisterBuiltin("my_builtin", args =>
@@ -757,56 +809,64 @@ executor.RegisterBuiltin("my_builtin", args =>
 });
 ```
 
-Call from YAML via: `- call: { fn: my_builtin, args: { x: "$$target_x" } }`
+Call it from YAML with `- call: { fn: my_builtin, args: { x: "$$target_x" } }`.
 
-### Adding a new map area
+#### Adding a new map area
 
-1. Add a tileset entry in `tilesets.yaml` if you need new tile types
-2. Add the map definition in `maps.yaml` with an ASCII grid and legend
-3. Add transition tiles in existing maps pointing to your new map's ID
-4. Place NPCs and items in the `npcs` and `items` lists
-5. No C# changes needed
+1. Add a tileset entry in `tilesets.yaml` if you need new tile types.
+2. Add the map definition in `maps.yaml` with an ASCII grid and legend.
+3. Add transition tiles in existing maps that point to your new map's ID.
+4. Place NPCs and items in the `npcs` and `items` lists.
+5. No C# changes are needed.
 
-### Adding a new renderer
+#### Adding a new renderer (client)
 
-1. Implement `IRenderer` in a new class
-2. Inject `SnapshotBuilder` from `EngineContext`
-3. Call `BuildFull()` on map load, `BuildDelta()` each frame
-4. Resolve `LayerData.ArtId` against your own asset cache
-5. No engine changes needed
+1. Implement `IRenderer` in the client project.
+2. Get the engine's `SnapshotBuilder` from the game's bootstrap.
+3. Call `BuildFull()` on map load and `BuildDelta()` each frame.
+4. Resolve `LayerData.ArtId` against your own asset cache.
+5. No engine changes are needed.
 
 ---
 
-## 14. What Stays in C# vs YAML
+## 14. What Lives Where
 
-### Always in C#
+### Engine C# (this repository)
 
 - The four effect primitives (`set`, `add`, `emit`, `call`)
 - Dot-path walking logic
 - Event bus routing
 - YAML parsing and schema validation
+- Rule evaluation and built-in dispatch (not the rules or built-ins themselves)
+- ASCII grid parsing and map transitions
+- Snapshot building and delta computation
+- The `IRenderer` interface (not its implementations)
+
+### Game C# (consuming project)
+
 - Rule function implementations (the actual boolean logic)
 - Built-in function implementations
-- XP curve math
-- ASCII grid parsing
-- Delta snapshot computation
+- Game-specific math, such as XP curves or damage formulas
+- The bootstrap that registers rules, built-ins and schema requirements, and loads content
+
+### Game YAML (consuming project)
+
+- All content definitions (items, skills, maps, tilesets, NPCs, quests, and so on)
+- All game system triggers, rule lists and success effects
+- All tile behaviours (`on_enter`, `on_interact`)
+- All map layouts, area connections, and NPC and item placements
+- All tuning values and flavour text
+
+### Client code (consuming project)
+
 - `IRenderer` implementations
+- Asset caches that resolve `ArtId`s
+- Input handling that emits events onto the bus
 
-### Always in YAML
+### The grey area: rule params
 
-- All content definitions (items, skills, maps, tilesets, entities, NPCs, quests)
-- All game system triggers, rule lists, and success effects
-- All milestone effects
-- All tile behaviors (on_enter, on_interact)
-- All map layouts and area connections
-- All NPC and item placements
-- All stat values, XP amounts, recipe lists
-- All flavor text and meta dialogue
-
-### The grey area — rule params
-
-Rule *names* are in YAML. Rule *logic* is in C#. Rule *parameters* (like `source: door`) are in YAML and passed to the rule via `ctx.RuleParam()`. This is intentional — it lets the same rule function work across different content types without any C# changes.
+Rule *names* are in YAML. Rule *logic* is in game C#. Rule *parameters* (like `source: door`) are in YAML and reach the rule through `ctx.RuleParam()`. This is intentional: the same rule function can work across different content types without any C# changes.
 
 ---
 
-*Document reflects architectural state as of initial engine design phase. Update when new systems, rules, or content types are added.*
+*This document reflects the engine's architecture as of the initial design phase. Update it when engine contracts change: primitives, parsed YAML keys, engine-owned state paths, or public APIs.*
