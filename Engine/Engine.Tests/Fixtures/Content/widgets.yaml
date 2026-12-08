@@ -1,0 +1,14 @@
+- id: small_widget
+  name: Small widget
+  size: 3
+  weight: 1.5
+  enabled: true
+  label: "42"
+  tags: [red, round]
+  nested:
+    depth: 2
+    caption: deep
+
+- id: large_widget
+  name: Large widget
+  size: 10

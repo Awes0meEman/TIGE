@@ -44,7 +44,7 @@ D5 and D6 follow from D1–D3. If you disagree with either, raise it before Mile
 
 ## 3. Component map
 
-✅ = exists as a stub today. Everything else is new.
+✅ = exists in the codebase (as a stub, or implemented if its milestone is done). Everything else is new.
 
 ### Core (`Engine.Core`)
 
@@ -53,7 +53,7 @@ D5 and D6 follow from D1–D3. If you disagree with either, raise it before Mile
 | ✅ `GameState` | Dot-path `Get`/`Set`/`Add`/`Remove` over nested dictionaries. Typed reads. Records changed paths for snapshots and persistence. |
 | ✅ `Definition` | Read-only wrapper over a content dictionary, with typed and dot-path access. |
 | ✅ `ContentRegistry` | Loads content types from files or whole directories. Lookups, metadata, cross-reference checks. |
-| ✅ `SchemaValidator` | Required fields per content type. The engine registers `maps`, `tilesets` and `entity_kinds`; games add their own with `Require(...)`. |
+| ✅ `SchemaValidator` | Required fields per content type. The engine registers `maps` and `tilesets` (and `entity_kinds` once M3/M4 define them); games add their own with `Require(...)`. |
 | `YamlLoader` | The only place YamlDotNet is used. Converts parsed YAML into `Dictionary<string, object>`, `List<object>`, `long`, `double`, `bool`, `string` and `null`, and keeps file and line for diagnostics. |
 | `Diagnostics` | Collects load-time errors with file and line, so you see every problem in one run instead of one per run. Also provides runtime logging and event tracing. |
 | ✅ `EventBus` | FIFO queue, stable subscriber order, per-tick event budget (D6). |
@@ -100,7 +100,7 @@ D5 and D6 follow from D1–D3. If you disagree with either, raise it before Mile
 
 Each milestone ends with working, tested code. Test fixtures stay minimal and neutral (see CLAUDE.md).
 
-### M0: Foundations
+### M0: Foundations ✅ done
 `YamlLoader`, `Diagnostics`, `GameState`, `Definition`, `SchemaValidator`, `ContentRegistry`.
 **Done when** fixture YAML loads into typed dictionaries; missing required fields are reported with file and line; dot-path reads and writes work, including change tracking.
 

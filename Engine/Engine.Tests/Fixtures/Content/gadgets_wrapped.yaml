@@ -1,0 +1,8 @@
+version: 2
+scale:
+  base: 100
+gadgets:
+  - id: gear
+    name: Gear
+  - id: spring
+    name: Spring

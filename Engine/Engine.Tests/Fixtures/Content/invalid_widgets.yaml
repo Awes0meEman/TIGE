@@ -1,0 +1,15 @@
+- id: no_name
+  size: 1
+
+- name: No id
+
+- id: 7
+  name: Numeric id
+
+- just a string
+
+- id: good
+  name: Good
+
+- id: good
+  name: Duplicate of good

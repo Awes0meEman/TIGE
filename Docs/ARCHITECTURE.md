@@ -326,31 +326,78 @@ SystemLoader handler (subscribed at startup)
 
 ## 8. Content Registry
 
-Definitions are stored as `Dictionary<string, object>` — no typed C# model classes. Every field is dynamic. Adding a new field to any YAML file requires zero C# changes.
+Definitions are stored as `Dictionary<string, object?>`, with no typed C# model classes. Every field is dynamic. Adding a new field to any YAML file requires zero C# changes.
+
+### YAML value types
+
+`YamlLoader` is the only code that touches YamlDotNet. It turns every file into plain .NET values, so the rest of the engine and every game see only these types:
+
+| YAML | .NET |
+|---|---|
+| mapping | `Dictionary<string, object?>` (ordinal keys, source order) |
+| sequence | `List<object?>` |
+| plain `~`, `null`, empty | `null` |
+| plain `true` / `false` | `bool` |
+| plain integer (`42`, `0x1F`, `0o17`) | `long` (`double` if too large) |
+| plain float (`1.5`, `2e3`, `.inf`, `.nan`) | `double` |
+| any other plain scalar | `string` |
+| quoted (`"42"`) or block (`|`, `>`) scalar | `string`, always |
+
+This is the YAML 1.2 core schema, so `yes`, `no`, `on` and `off` are strings. Explicit core tags (`!!str`, `!!int`, `!!float`, `!!bool`, `!!null`) are honoured. A value that doesn't match its tag is an error, and an unknown tag is a warning (the value is kept as a string). Duplicate keys, non-scalar keys and multi-document files are errors.
+
+`YamlLoadResult.LocationOf(node)` and `LocationOf(map, key)` give the file, line and column of any loaded map, list or key, for use in diagnostics.
+
+### Diagnostics
+
+Loading never throws for bad content. Every problem is reported to a shared `Diagnostics` collector with its file, line and column. The bad entry is skipped and loading carries on, so one run reports every problem. Once everything is loaded, the host calls `diagnostics.ThrowIfErrors()`, which throws a `ContentLoadException` listing every error in this form:
+
+```
+content/items.yaml:14:3: error: items 'iron_sword' is missing required field 'type'.
+```
 
 ### Loading
 
 ```csharp
-// Flat list file (items, doors, maps, tilesets, entities, npcs, quests)
+var diagnostics = new Diagnostics();
+var content = new ContentRegistry(validator, diagnostics);
+
+// List file: the root is a list of definitions
 content.LoadList("items", "content/items.yaml");
 
-// Wrapped file — list is nested under a key, with top-level metadata
+// Every .yaml/.yml file under a directory, recursively, in ordinal path order
+content.LoadListDirectory("items", "content/items/");
+
+// Wrapped file: the list sits under a key, and the other top-level keys become metadata
 content.LoadWrapped("skills", "content/skills.yaml", listKey: "skills");
-// Also stores xp_curve, level_cap etc. accessible via content.GetMeta()
+content.GetMeta("skills")["level_cap"];   // xp_curve, level_cap, ...
+
+diagnostics.ThrowIfErrors();
 ```
+
+A content type may be loaded from any number of files. These rules apply across all of them:
+- Every entry must be a map with a non-empty string `id`, whether or not `id` is registered as required.
+- Ids are unique within a type. A later duplicate is an error and is skipped.
+- Metadata keys must not be redefined by another wrapped file.
+- Definitions keep load order (`content.GetAll(type)`), so iteration is deterministic.
 
 ### Reading definitions
 
 ```csharp
-Definition item = content.Get("items", "iron_sword");    // throws if missing
-Definition item = content.TryGet("items", "iron_sword"); // null if missing
+Definition item = content.Get("items", "iron_sword");    // throws KeyNotFoundException if missing
+Definition? item = content.TryGet("items", "iron_sword"); // null if missing
+content.Has("items", "iron_sword");
+content.GetAll("items");                                 // load order
 
-item.Get<string>("name")                          // top-level field
-item.GetPath<string>("craft_requirement.skill")   // nested dot-path
-item.GetPath<int>("craft_requirement.level")
-item.GetList<Dictionary<string,object>>("effects") // list field
-item.Has("training_cost")                          // field existence check
+item.Id; item.Type; item.Source;                   // "iron_sword", "items", file:line:col
+item.Get<string>("name")                           // top-level field; throws if missing or null
+item.GetPath<int>("craft_requirement.level")       // nested dot-path
+item.TryGet<double>("weight", out var weight)      // false if missing or null
+item.TryGetPath<string>("craft_requirement.skill", out var skill)
+item.GetList<Dictionary<string, object?>>("effects") // list field; empty if missing
+item.Has("training_cost"); item.HasPath("stats.attack") // true even if the value is null
 ```
+
+Typed reads are strict. Numbers convert between numeric types only without loss: `4.0` reads as `int`, but `4.5` and out-of-range values throw `InvalidCastException`. Strings are never parsed, so a quoted `"5"` cannot be read as `int`. Error messages name the field and definition, for example `Field 'size' of widgets 'w1'`.
 
 ### Schema validation
 
@@ -381,12 +428,26 @@ All runtime state lives in `GameState`. The engine reserves the `world.*` bucket
 ### Dot-path access
 
 ```csharp
-state.Get("player.skills.blacksmithing.level")   // read
-state.Set("player.skills.blacksmithing.xp", 150) // write
-state.Add("player.known_recipes", "iron_sword")  // append to list
+state.Get("player.skills.blacksmithing.level")      // object?; null if any segment is missing
+state.Has("player.flags.met_king")                  // true even if the value is null
+state.TryGet<int>("player.skills.blacksmithing.level", out var level)
+state.GetOrDefault("player.gold", 0)
+state.GetList<string>("player.known_recipes")       // empty if missing
+
+state.Set("player.skills.blacksmithing.xp", 150)    // creates intermediate maps
+state.Add("player.known_recipes", "iron_sword")     // list: append (creates the list if missing)
+state.Add("player.skills.blacksmithing.xp", 25)     // number: sum (starts from the value if missing)
+state.Remove("player.flags.met_king")               // false if it did not exist
 ```
 
-Intermediate dictionaries are created automatically by `Set`. Reads return `null` if any segment of the path is missing.
+- **Writes.** `Set` and `Add` create intermediate maps as needed. Writing through a segment that holds a non-map value throws `InvalidOperationException`, and a failed write changes nothing.
+- **Normalised values.** On write, values are converted to the same plain types the YAML loader produces (`long`, `double`, `bool`, `string`, `null`, `Dictionary<string, object?>`, `List<object?>`), and containers are deep-copied. Other types throw `ArgumentException`. This keeps state serialisable (M5) and keeps callers' objects from changing state behind its back.
+- **Reads.** Containers returned by reads are the live state. Treat them as read-only and write through `Set`, `Add` and `Remove`. Typed reads follow the same strict rules as `Definition`.
+- **`Add`.** A list gets the value appended. Two numbers are summed, and the result stays a `long` only if both are whole numbers; `long` overflow throws. Any other combination throws.
+
+### Change tracking
+
+Every `Set`, `Add` and successful `Remove` records its path. `state.ChangedPaths` lists the paths written since the last `state.TakeChanges()`, in first-write order and without duplicates. `TakeChanges()` returns them and starts a new record. Snapshots (M4) and persistence (M5) use this to find what changed.
 
 ### Engine-owned paths
 
